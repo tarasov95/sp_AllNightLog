@@ -17,6 +17,7 @@ ALTER PROCEDURE dbo.sp_AllNightLog
 								@PollForNewDatabases BIT = 0, /* Formerly Pollster */
 								@Backup BIT = 0, /* Formerly LogShaming */
 								@PollDiskForNewDatabases BIT = 0,
+								@RestorePathBase NVARCHAR(512) = NULL,
 								@Restore BIT = 0,
 								@Debug BIT = 0,
 								@Help BIT = 0,
@@ -55,6 +56,7 @@ BEGIN
 	
 		* @Backup = 1 polls msdbCentral.dbo.backup_worker for databases not backed up in [RPO], takes LOG backups
 			* Will switch to a full backup if none exists
+		* @PollDiskForNewDatabases = 1 polls a specific @RestorePathBase for new restore candidates
 	
 	
 		To learn more, visit http://FirstResponderKit.org where you can download new
@@ -76,6 +78,7 @@ BEGIN
 	
 		  @PollForNewDatabases BIT, defaults to 0. When this is set to 1, runs in a perma-loop to find new entries in sys.databases 
 		  @Backup BIT, defaults to 0. When this is set to 1, runs in a perma-loop checking the backup_worker table for databases that need to be backed up
+		  @RestorePathBase NVARCHAR(512), required when @PollDiskForNewDatabases = 1. This is the restore base path to scan.
 		  @Debug BIT, defaults to 0. Whent this is set to 1, it prints out dynamic SQL commands
 		  @RPOSeconds BIGINT, defaults to 30. Value in seconds you want to use to determine if a new log backup needs to be taken.
 		  @BackupPath NVARCHAR(MAX), defaults to = ''D:\Backup''. You 99.99999% will need to change this path to something else. This tells Ola''s job where to put backups.
@@ -126,6 +129,7 @@ DECLARE @restore_path_base NVARCHAR(MAX); --Used to hold the base backup path in
 DECLARE @restore_path_full NVARCHAR(MAX); --Used to hold the full backup path in our configuration table
 DECLARE @restore_path_diff NVARCHAR(MAX); --Used to hold the diff backup path in our configuration table
 DECLARE @restore_path_log NVARCHAR(MAX); --Used to hold the log backup path in our configuration table
+DECLARE @restore_worker_path_base NVARCHAR(512); --Used to hold the restore path assigned to the selected restore_worker row
 DECLARE @restore_move_files INT; -- used to hold the move files bit in our configuration table
 DECLARE @db_sql NVARCHAR(MAX) = N''; --Used to hold the dynamic SQL to create msdbCentral
 DECLARE @tbl_sql NVARCHAR(MAX) = N''; --Used to hold the dynamic SQL that creates tables in msdbCentral
@@ -195,69 +199,34 @@ IF NOT EXISTS (SELECT * FROM sys.procedures WHERE name = 'sp_DatabaseRestore')
 		END 
 
 
-IF (@PollDiskForNewDatabases = 1 OR @Restore = 1) AND OBJECT_ID('msdb.dbo.restore_configuration') IS NOT NULL
-    BEGIN
-
-		IF @Debug = 1 RAISERROR('Checking restore path', 0, 1) WITH NOWAIT;
-
-		SELECT @restore_path_base = CONVERT(NVARCHAR(512), configuration_setting)
-		FROM msdb.dbo.restore_configuration c
-		WHERE configuration_name = N'log restore path';
-
+IF @PollDiskForNewDatabases = 1
+	BEGIN
+		SET @restore_path_base = @RestorePathBase;
 
 		IF @restore_path_base IS NULL
 			BEGIN
-				RAISERROR('@restore_path cannot be NULL. Please check the msdb.dbo.restore_configuration table', 0, 1) WITH NOWAIT;
+				RAISERROR('@RestorePathBase is required when @PollDiskForNewDatabases = 1.', 0, 1) WITH NOWAIT;
 				RETURN;
 			END;
 
-        IF CHARINDEX('**', @restore_path_base) <> 0
-            BEGIN
+		IF OBJECT_ID('msdb.dbo.restore_configuration') IS NOT NULL
+			BEGIN
+				SELECT @rto = CONVERT(INT, configuration_setting)
+				FROM msdb.dbo.restore_configuration c
+				WHERE configuration_name = N'log restore frequency';
 
-                /* If they passed in a dynamic **DATABASENAME**, stop at that folder looking for databases. More info: https://github.com/BrentOzarULTD/SQL-Server-First-Responder-Kit/issues/993 */
-                IF CHARINDEX('**DATABASENAME**', @restore_path_base) <> 0
-                    BEGIN
-                    SET @restore_path_base = SUBSTRING(@restore_path_base, 1, CHARINDEX('**DATABASENAME**',@restore_path_base) - 2);
-                    END;
-
-                SET @restore_path_base = REPLACE(@restore_path_base, '**AVAILABILITYGROUP**', '');
-                SET @restore_path_base = REPLACE(@restore_path_base, '**BACKUPTYPE**', 'FULL');
-                SET @restore_path_base = REPLACE(@restore_path_base, '**SERVERNAME**', REPLACE(CAST(SERVERPROPERTY('servername') AS nvarchar(max)),'\','$'));
-
-                IF CHARINDEX('\',CAST(SERVERPROPERTY('servername') AS nvarchar(max))) > 0
-                    BEGIN
-                        SET @restore_path_base = REPLACE(@restore_path_base, '**SERVERNAMEWITHOUTINSTANCE**', SUBSTRING(CAST(SERVERPROPERTY('servername') AS nvarchar(max)), 1, (CHARINDEX('\',CAST(SERVERPROPERTY('servername') AS nvarchar(max))) - 1)));
-                        SET @restore_path_base = REPLACE(@restore_path_base, '**INSTANCENAME**', SUBSTRING(CAST(SERVERPROPERTY('servername') AS nvarchar(max)), CHARINDEX('\',CAST(SERVERPROPERTY('servername') AS nvarchar(max))), (LEN(CAST(SERVERPROPERTY('servername') AS nvarchar(max))) - CHARINDEX('\',CAST(SERVERPROPERTY('servername') AS nvarchar(max)))) + 1));
-                    END
-                    ELSE /* No instance installed */
-                    BEGIN
-                        SET @restore_path_base = REPLACE(@restore_path_base, '**SERVERNAMEWITHOUTINSTANCE**', CAST(SERVERPROPERTY('servername') AS nvarchar(max)));
-                        SET @restore_path_base = REPLACE(@restore_path_base, '**INSTANCENAME**', 'DEFAULT');
-                    END
-
-                IF CHARINDEX('**CLUSTER**', @restore_path_base) <> 0
-                    BEGIN
-                    DECLARE @ClusterName NVARCHAR(128);
-                    IF EXISTS(SELECT * FROM sys.all_objects WHERE name = 'dm_hadr_cluster')
-                        BEGIN
-                            SELECT @ClusterName = cluster_name FROM sys.dm_hadr_cluster;
-                        END
-                    SET @restore_path_base = REPLACE(@restore_path_base, '**CLUSTER**', COALESCE(@ClusterName,''));
-                    END;
-
-            END /* IF CHARINDEX('**', @restore_path_base) <> 0 */
-		
-		SELECT @restore_move_files = CONVERT(BIT, configuration_setting)
-		FROM msdb.dbo.restore_configuration c
-		WHERE configuration_name = N'move files';
-		
-		IF @restore_move_files is NULL
-		BEGIN
-			-- Set to default value of 1
-			SET @restore_move_files = 1
-		END
-
-    END /* IF @PollDiskForNewDatabases = 1 OR @Restore = 1 */
+				IF @rto IS NULL
+					BEGIN
+						RAISERROR('@rto cannot be NULL. Please check the msdb.dbo.restore_configuration table', 0, 1) WITH NOWAIT;
+						RETURN;
+					END;
+			END;
+		ELSE
+			BEGIN
+				RAISERROR('msdb.dbo.restore_configuration does not exist, please run setup script', 0, 1) WITH NOWAIT;
+				RETURN;
+			END;
+	END
 
 
 /*
@@ -482,7 +451,7 @@ DiskPollster:
 
 	IF @Debug = 1 RAISERROR('Beginning DiskPollster', 0, 1) WITH NOWAIT;
 	
-	IF OBJECT_ID('msdb.dbo.restore_configuration') IS NOT NULL
+	IF OBJECT_ID('msdb.dbo.restore_worker') IS NOT NULL
 	
 		BEGIN
 		
@@ -549,6 +518,19 @@ DiskPollster:
 						IF (
 							SELECT COUNT(*) 
 							FROM @FileList AS fl 
+							WHERE fl.BackupFile LIKE '%network path%'
+							AND fl.BackupFile LIKE '%not found%'
+							) >= 1
+
+							BEGIN
+							
+								RAISERROR('The network path was not found for %s', 16, 1, @restore_path_base) WITH NOWAIT;
+
+							END;
+
+						IF (
+							SELECT COUNT(*) 
+							FROM @FileList AS fl 
 							) = 1
 						AND (
 							SELECT COUNT(*) 
@@ -576,8 +558,9 @@ DiskPollster:
 
 							END;
 
-						INSERT msdb.dbo.restore_worker (database_name) 
-						SELECT fl.BackupFile
+						INSERT msdb.dbo.restore_worker (database_name, restore_path_base) 
+						SELECT fl.BackupFile,
+							   @restore_path_base
 						FROM @FileList AS fl
 						WHERE fl.BackupFile IS NOT NULL
 						AND fl.BackupFile COLLATE DATABASE_DEFAULT NOT IN (SELECT name from sys.databases where database_id < 5)
@@ -586,6 +569,7 @@ DiskPollster:
 							SELECT 1
 							FROM msdb.dbo.restore_worker rw
 							WHERE rw.database_name = fl.BackupFile
+							AND rw.restore_path_base = @restore_path_base
 							)
 
 						IF @Debug = 1 RAISERROR('Checking for wayward databases', 0, 1) WITH NOWAIT;
@@ -603,7 +587,8 @@ DiskPollster:
 								
 							SELECT 1
 							FROM msdb.dbo.restore_worker rw WITH (READPAST)
-							WHERE rw.last_log_restore_finish_time < '99991231'
+							WHERE rw.restore_path_base = @restore_path_base
+							AND rw.last_log_restore_finish_time < '99991231'
 							AND rw.last_log_restore_start_time < DATEADD(SECOND, (@rto * -1), GETDATE())			
 							AND EXISTS (
 									SELECT 1
@@ -623,7 +608,8 @@ DiskPollster:
 												rw.is_completed = 1,
 												rw.last_log_restore_start_time = '19000101'
 									FROM msdb.dbo.restore_worker rw
-									WHERE rw.last_log_restore_finish_time < '99991231'
+									WHERE rw.restore_path_base = @restore_path_base
+									AND rw.last_log_restore_finish_time < '99991231'
 									AND rw.last_log_restore_start_time < DATEADD(SECOND, (@rto * -1), GETDATE())
 									AND EXISTS (
 											SELECT 1
@@ -1128,13 +1114,22 @@ IF @Restore = 1
 						SELECT @rto  = CONVERT(INT, configuration_setting)
 						FROM msdb.dbo.restore_configuration c
 						WHERE configuration_name = N'log restore frequency';
-	
+
 							
 							IF @rto IS NULL
 								BEGIN
 									RAISERROR('@rto cannot be NULL. Please check the msdb.dbo.restore_configuration table', 0, 1) WITH NOWAIT;
 									RETURN;
 								END;	
+
+						SELECT @restore_move_files = CONVERT(BIT, configuration_setting)
+						FROM msdb.dbo.restore_configuration c
+						WHERE configuration_name = N'move files';
+
+						IF @restore_move_files IS NULL
+							BEGIN
+								SET @restore_move_files = 1;
+							END;
 	
 		
 				END;
@@ -1199,9 +1194,13 @@ IF @Restore = 1
 								
 								*/
 	
+										SELECT @database = NULL,
+											   @restore_worker_path_base = NULL;
+
 							
 										SELECT TOP (1) 
 												@database = rw.database_name,
+												@restore_worker_path_base = rw.restore_path_base,
 												@only_logs_after = case
                           when hl.restore_date < dateadd(hour, -5, getdate()) then null
                           else REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(30), dateadd(hour, -1*@IgnoreLogsOlderHours, hl.restore_date), 120), ' ', ''), '-', ''), ':', '')
@@ -1244,6 +1243,7 @@ IF @Restore = 1
 													-- 	-- AND (rw.error_number IS NULL OR rw.error_number > 0) /* negative numbers indicate human attention required */
 													-- )
 											)
+										AND rw.restore_path_base IS NOT NULL
 										AND rw.ignore_database = 0										
 										AND NOT EXISTS	(
 															/* Validation check to ensure the database either doesn't exist or is in a restoring/standby state */
@@ -1273,7 +1273,8 @@ IF @Restore = 1
 													rw.is_completed = 0,
 													rw.last_log_restore_start_time = GETDATE()
 										FROM msdb.dbo.restore_worker rw 
-										WHERE rw.database_name = @database;
+										WHERE rw.database_name = @database
+										AND rw.restore_path_base = @restore_worker_path_base;
 										END
 	
 							COMMIT;
@@ -1364,16 +1365,16 @@ IF @Restore = 1
 										
 										*/
 
-										SET @restore_path_full = @restore_path_base + N'\' + @database + N'\' + N'FULL\'
+										SET @restore_path_full = @restore_worker_path_base + N'\' + @database + N'\' + N'FULL\'
 										
 											SET @msg = N'Path for FULL backups for ' + @database + N' is ' + @restore_path_full
 											IF @Debug = 1 RAISERROR(@msg, 0, 1) WITH NOWAIT;
 
-										SET @restore_path_diff = @restore_path_base + N'\' + @database + N'\' + N'DIFF\'
+										SET @restore_path_diff = @restore_worker_path_base + N'\' + @database + N'\' + N'DIFF\'
 											SET @msg = N'Path for DIFF backups for ' + @database + N' is ' + @restore_path_diff
 											IF @Debug = 1 RAISERROR(@msg, 0, 1) WITH NOWAIT;
 
-										SET @restore_path_log = @restore_path_base + N'\' + @database + N'\' + N'LOG\'
+										SET @restore_path_log = @restore_worker_path_base + N'\' + @database + N'\' + N'LOG\'
 
 											SET @msg = N'Path for LOG backups for ' + @database + N' is ' + @restore_path_log
 											IF @Debug = 1 RAISERROR(@msg, 0, 1) WITH NOWAIT;
@@ -1462,7 +1463,8 @@ IF @Restore = 1
 												rw.error_number = @error_number,
 												rw.last_error_date = GETDATE()
 									FROM msdb.dbo.restore_worker rw 
-									WHERE rw.database_name = @database;
+									WHERE rw.database_name = @database
+									AND rw.restore_path_base = @restore_worker_path_base;
 
 
 								/*
@@ -1472,6 +1474,7 @@ IF @Restore = 1
 								*/
 
 								SET @database = NULL;
+								SET @restore_worker_path_base = NULL;
 
 										
 										/*
@@ -1513,7 +1516,8 @@ IF @Restore = 1
 											    rw.is_completed = 1,
 											    rw.last_log_restore_finish_time = GETDATE()
 								    FROM msdb.dbo.restore_worker rw 
-								    WHERE rw.database_name = @database;
+								    WHERE rw.database_name = @database
+								    AND rw.restore_path_base = @restore_worker_path_base;
 
                                 END
                             ELSE /* The database doesn't exist, or it's not in the restoring state */
@@ -1528,7 +1532,8 @@ IF @Restore = 1
                                                 rw.last_error_date = GETDATE()
 											    /* rw.last_log_restore_finish_time = GETDATE()    don't change this - the last log may still be successful */
 								    FROM msdb.dbo.restore_worker rw 
-								    WHERE rw.database_name = @database;
+								    WHERE rw.database_name = @database
+								    AND rw.restore_path_base = @restore_worker_path_base;
                                 END
 
 
@@ -1540,6 +1545,7 @@ IF @Restore = 1
 							*/
 
 							SET @database = NULL;
+							SET @restore_worker_path_base = NULL;
 
 
 						END; -- End update for successful backup	

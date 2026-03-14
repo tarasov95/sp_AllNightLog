@@ -18,7 +18,7 @@ ALTER PROCEDURE dbo.sp_AllNightLog_Setup
 				@RTOSeconds BIGINT = 30,
 				@BackupPath NVARCHAR(MAX) = NULL,
 				@RestorePath NVARCHAR(MAX) = NULL,
-				@Jobs TINYINT = 10,
+				@Jobs TINYINT = 1,
 				@RunSetup BIT = 0,
 				@UpdateSetup BIT = 0,
                 @EnableBackupJobs INT = NULL,
@@ -72,7 +72,6 @@ BEGIN
 			* dbo.restore_configuration
 				* Holds variables used by stored proc to make runtime decisions
 					* RTO: Seconds, how often to look for log backups to restore
-					* Restore Path: The path we feed to sp_DatabaseRestore 
 					* Move Files: Whether to move files to default data/log directories.
 			* dbo.restore_worker
 				* Holds list of databases and some information that helps our Agent jobs figure out if they need to look for files to restore
@@ -101,9 +100,10 @@ BEGIN
 		Parameter explanations:
 	
 		  @RunSetup	BIT, defaults to 0. When this is set to 1, it will run the setup portion to create database, tables, and worker jobs.
-		  @UpdateSetup BIT, defaults to 0. When set to 1, will update existing configs for RPO/RTO and database backup/restore paths.
+		  @UpdateSetup BIT, defaults to 0. When set to 1, will update existing configs for RPO/RTO, backup path, and restore poller path.
 		  @RPOSeconds BIGINT, defaults to 30. Value in seconds you want to use to determine if a new log backup needs to be taken.
 		  @BackupPath NVARCHAR(MAX), This is REQUIRED if @Runsetup=1. This tells Ola''s job where to put backups.
+		  @RestorePath NVARCHAR(MAX), optional. When provided, this is written into the PollDisk job step as @RestorePathBase.
 		  @MoveFiles BIT, defaults to 1. When this is set to 1, it will move files to default data/log directories
 		  @Debug BIT, defaults to 0. Whent this is set to 1, it prints out dynamic SQL commands
 	
@@ -152,6 +152,7 @@ DECLARE @error_state INT; --Used for TRY/CATCH
 DECLARE @msg NVARCHAR(4000) = N''; --Used for RAISERROR
 DECLARE @rpo INT; --Used to hold the RPO value in our configuration table
 DECLARE @backup_path NVARCHAR(MAX); --Used to hold the backup path in our configuration table
+DECLARE @restore_path_base NVARCHAR(512); --Used to hold the restore path for restore_worker rows
 DECLARE @db_sql NVARCHAR(MAX) = N''; --Used to hold the dynamic SQL to create msdbCentral
 DECLARE @tbl_sql NVARCHAR(MAX) = N''; --Used to hold the dynamic SQL that creates tables in msdbCentral
 DECLARE @database_name NVARCHAR(256) = N'msdbCentral'; --Used to hold the name of the database we create to centralize data
@@ -177,6 +178,10 @@ DECLARE @job_command_backups NVARCHAR(MAX) = N'''EXEC sp_AllNightLog @Backup = 1
 DECLARE @job_name_restores NVARCHAR(MAX) = N'''sp_AllNightLog_Restore_Job_'''; --Name of log backup job
 DECLARE @job_description_restores NVARCHAR(MAX) = N'''This is a worker for the purposes of restoring log backups from msdb.dbo.restore_worker queue table.'''; --Job description
 DECLARE @job_command_restores NVARCHAR(MAX) = N'''EXEC sp_AllNightLog @Restore = 1'''; --Command the Agent job will run
+DECLARE @job_command_poll_disk NVARCHAR(MAX) = CASE
+													WHEN @RestorePath IS NULL THEN N'EXEC sp_AllNightLog @PollDiskForNewDatabases = 1'
+													ELSE N'EXEC sp_AllNightLog @PollDiskForNewDatabases = 1, @RestorePathBase = N''' + REPLACE(@RestorePath, '''', '''''') + N''''
+												END; --Command the Agent job will run
 
 
 /*
@@ -333,7 +338,7 @@ IF @UpdateSetup = 1
 
 		BEGIN
 
-			RAISERROR('If you want to update configuration settings, they can''t be NULL. Please Make sure @RPOSeconds / @RTOSeconds or @BackupPath / @RestorePath has a value', 0, 1) WITH NOWAIT;
+			RAISERROR('If you want to update configuration settings, they can''t be NULL. Please make sure @RPOSeconds / @RTOSeconds, @BackupPath, @RestorePath, or the job enable flags have a value.', 0, 1) WITH NOWAIT;
 
 			RETURN;
 
@@ -625,12 +630,11 @@ BEGIN
 								
 								INSERT msdb.dbo.restore_configuration (database_name, configuration_name, configuration_description, configuration_setting) 
 												  VALUES ('all', 'log restore frequency', 'The length of time in second between Log Restores.', @RTOSeconds);
-								
-								INSERT msdb.dbo.restore_configuration (database_name, configuration_name, configuration_description, configuration_setting) 
-												  VALUES ('all', 'log restore path', 'The path to which Log Restores come from.', @RestorePath);	
 
 								INSERT msdb.dbo.restore_configuration (database_name, configuration_name, configuration_description, configuration_setting) 
 												  VALUES ('all', 'move files', 'Determines if we move database files to default data/log directories.', @MoveFiles);	
+
+								SET @restore_path_base = CONVERT(NVARCHAR(512), @RestorePath);
 
 						IF OBJECT_ID('msdb.dbo.restore_worker') IS NULL
 							
@@ -642,6 +646,7 @@ BEGIN
 								CREATE TABLE msdb.dbo.restore_worker (
 																		 id INT IDENTITY(1, 1) PRIMARY KEY CLUSTERED, 
 																		 database_name NVARCHAR(256), 
+																		 restore_path_base NVARCHAR(512),
 																		 last_log_restore_start_time DATETIME DEFAULT '19000101', 
 																		 last_log_restore_finish_time DATETIME DEFAULT '99991231', 
 																		 is_started BIT DEFAULT 0, 
@@ -654,19 +659,44 @@ BEGIN
 																	     );
 
 								
-								RAISERROR('Inserting databases for restores', 0, 1) WITH NOWAIT;
+								-- RAISERROR('Inserting databases for restores', 0, 1) WITH NOWAIT;
 						
-								INSERT msdb.dbo.restore_worker (database_name) 
-								SELECT d.name
-								FROM sys.databases d
-								WHERE NOT EXISTS (
-									SELECT * 
-									FROM msdb.dbo.restore_worker bw
-									WHERE bw.database_name = d.name
-												)
-								AND d.database_id > 4;
+								-- INSERT msdb.dbo.restore_worker (database_name, restore_path_base) 
+								-- SELECT d.name,
+								-- 	   @restore_path_base
+								-- FROM sys.databases d
+								-- WHERE NOT EXISTS (
+								-- 	SELECT * 
+								-- 	FROM msdb.dbo.restore_worker bw
+								-- 	WHERE bw.database_name = d.name
+								-- 	AND (
+								-- 		bw.restore_path_base = @restore_path_base
+								-- 		OR (bw.restore_path_base IS NULL AND @restore_path_base IS NULL)
+								-- 	)
+								-- 				)
+								-- AND d.database_id > 4;
 							
 							
+							END;
+						ELSE
+							BEGIN
+								IF COL_LENGTH('msdb.dbo.restore_worker', 'restore_path_base') IS NULL
+									BEGIN
+										RAISERROR('Adding restore_path_base to msdb.dbo.restore_worker', 0, 1) WITH NOWAIT;
+
+										ALTER TABLE msdb.dbo.restore_worker
+										ADD restore_path_base NVARCHAR(512) NULL;
+									END;
+
+								-- IF @restore_path_base IS NOT NULL
+								-- 	BEGIN
+								-- 		RAISERROR('Backfilling restore_path_base in msdb.dbo.restore_worker', 0, 1) WITH NOWAIT;
+
+								-- 		UPDATE rw
+								-- 				SET rw.restore_path_base = @restore_path_base
+								-- 		FROM msdb.dbo.restore_worker rw
+								-- 		WHERE rw.restore_path_base IS NULL;
+								-- 	END;
 							END;
 
 
@@ -834,7 +864,7 @@ BEGIN
 						EXEC msdb.dbo.sp_add_jobstep @job_name = sp_AllNightLog_PollDiskForNewDatabases, 
 													 @step_name = sp_AllNightLog_PollDiskForNewDatabases, 
 													 @subsystem = 'TSQL', 
-													 @command = 'EXEC sp_AllNightLog @PollDiskForNewDatabases = 1';
+													 @command = @job_command_poll_disk;
 					
 					
 					
@@ -1301,14 +1331,34 @@ IF @UpdateSetup = 1
 
 							BEGIN
 								
-								RAISERROR('Attempting to update Restore Path setting', 0, 1) WITH NOWAIT;
+								RAISERROR('Attempting to update Restore Poller Path', 0, 1) WITH NOWAIT;
 
-								UPDATE c
-										SET c.configuration_setting = @RestorePath
-								FROM msdb.dbo.restore_configuration AS c
-								WHERE c.configuration_name = N'log restore path';
+								EXEC msdb.dbo.sp_update_jobstep @job_name = N'sp_AllNightLog_PollDiskForNewDatabases',
+															   @step_name = N'sp_AllNightLog_PollDiskForNewDatabases',
+															   @command = @job_command_poll_disk;
+							END;
 
+						SET @restore_path_base = CONVERT(NVARCHAR(512), @RestorePath);
 
+						IF OBJECT_ID('msdb.dbo.restore_worker') IS NOT NULL
+							BEGIN
+								IF COL_LENGTH('msdb.dbo.restore_worker', 'restore_path_base') IS NULL
+									BEGIN
+										RAISERROR('Adding restore_path_base to msdb.dbo.restore_worker', 0, 1) WITH NOWAIT;
+
+										ALTER TABLE msdb.dbo.restore_worker
+										ADD restore_path_base NVARCHAR(512) NULL;
+									END;
+
+								IF @restore_path_base IS NOT NULL
+									BEGIN
+										RAISERROR('Backfilling restore_path_base in msdb.dbo.restore_worker', 0, 1) WITH NOWAIT;
+
+										UPDATE rw
+												SET rw.restore_path_base = @restore_path_base
+										FROM msdb.dbo.restore_worker rw
+										WHERE rw.restore_path_base IS NULL;
+									END;
 							END;
 
 					END TRY
@@ -1341,4 +1391,3 @@ IF @UpdateSetup = 1
 
 END; -- Final END for stored proc
 GO
-
